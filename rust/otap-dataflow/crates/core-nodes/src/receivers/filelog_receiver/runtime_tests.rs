@@ -1119,6 +1119,84 @@ fn multi_file_shared_probe_release_wakes_reader() {
     assert_eq!(fixture.saved_offset(), 13);
 }
 
+/// Scenario: an acknowledged file is deleted while its descriptor is evicted, and a new
+/// matching file at a different path receives the freed device and inode numbers.
+/// Guarantees: the new file is admitted and read during the same run instead of being
+/// suppressed as the still-resident deleted file; an unrelated new file is a liveness control.
+#[test]
+fn reused_locator_after_eviction_admits_new_file() {
+    use std::os::unix::fs::MetadataExt;
+    let mut fixture = Fixture::new(b"first\n");
+    fixture.multifile();
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline.next("first").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+
+    let old = std::fs::metadata(&fixture.path).unwrap();
+    std::fs::remove_file(&fixture.path).unwrap();
+    pipeline.send_worker_command(super::runtime_worker::Command::Evict);
+
+    // Allocate non-matching files until the filesystem reuses the freed inode.
+    let stash = fixture.temp.path().join("stash");
+    std::fs::create_dir(&stash).unwrap();
+    let mut reused = None;
+    for index in 0..50_000 {
+        let candidate = stash.join(format!("p{index}.tmp"));
+        std::fs::write(&candidate, b"new-file\n").unwrap();
+        let meta = std::fs::metadata(&candidate).unwrap();
+        if meta.dev() == old.dev() && meta.ino() == old.ino() {
+            reused = Some(candidate);
+            break;
+        }
+    }
+    let Some(reused) = reused else {
+        eprintln!("INCONCLUSIVE: filesystem did not reuse inode {}", old.ino());
+        pipeline.shutdown();
+        pipeline.join();
+        return;
+    };
+    let new_file = fixture.temp.path().join("b.log");
+    std::fs::rename(&reused, &new_file).unwrap();
+    std::fs::remove_dir_all(&stash).unwrap();
+    eprintln!("inode {} reused by {}", old.ino(), new_file.display());
+
+    let reused_delivery = pipeline.received.recv_timeout(Duration::from_secs(5));
+    let control = fixture.temp.path().join("c.log");
+    std::fs::write(&control, b"control\n").unwrap();
+    let mut bodies = Vec::new();
+    if let Ok(received) = reused_delivery {
+        bodies.push(received.body.clone());
+        received.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    }
+    while let Ok(received) = pipeline.received.recv_timeout(Duration::from_secs(5)) {
+        bodies.push(received.body.clone());
+        received.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    }
+    eprintln!("delivered bodies: {bodies:?}");
+    pipeline.shutdown();
+    pipeline.join();
+    let restarted = Pipeline::start(&fixture, None);
+    let mut after_restart = Vec::new();
+    while let Ok(received) = restarted.received.recv_timeout(Duration::from_secs(5)) {
+        after_restart.push(received.body.clone());
+        received.reply.send(true).unwrap();
+        let _ = restarted.applied.recv_timeout(LIMIT).unwrap();
+    }
+    eprintln!("delivered after restart: {after_restart:?}");
+    restarted.shutdown();
+    restarted.join();
+    assert!(
+        bodies.iter().any(|b| b == "control"),
+        "control file must be discovered: {bodies:?}"
+    );
+    assert!(
+        bodies.iter().any(|b| b == "new-file"),
+        "new file reusing the deleted file's inode was never read: {bodies:?}"
+    );
+}
+
 /// Scenario: multiple literal or recursive matches use varied decoding, framing, batching, and checkpoint settings.
 /// Guarantees: each file preserves record order and exact source-byte progress under small turns, exclusions, compaction, and delayed sync.
 #[test]
