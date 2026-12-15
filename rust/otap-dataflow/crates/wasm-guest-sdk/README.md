@@ -134,4 +134,12 @@ When throttled, `get_config` returns `ConfigError::Throttled`, not a JSON parsin
 error. Invalid JSON or a type mismatch returns `ConfigError::Deserialize`.
 The separate copy-byte budget still traps on exhaustion.
 
+## String value selection and editing
+
+The SDK re-exports `select_string_values` and the other
+[WIT kernels and types](wit/plugin.wit), and provides `stage_value_edits` to
+chunk edits within the host's argument budget. See the
+[host README](../wasm-host/README.md#string-value-selection-and-editing)
+for configuration and the currently supported log targets.
+
 This crate is internal and is not published to crates.io.

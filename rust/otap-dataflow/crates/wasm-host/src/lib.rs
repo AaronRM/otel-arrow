@@ -33,6 +33,8 @@
 #[cfg(feature = "wasm")]
 mod host;
 #[cfg(feature = "wasm")]
+mod log_values;
+#[cfg(feature = "wasm")]
 mod metrics;
 #[cfg(feature = "wasm")]
 mod processor;
@@ -60,6 +62,8 @@ mod bindings {
         imports: { default: trappable },
         with: {
             "otel:otap-dataflow-plugin/otel-kernels@0.2.0.pdata": crate::host::HostPdata,
+            "otel:otap-dataflow-plugin/otel-kernels@0.2.0.value-prefilter": crate::log_values::ValuePrefilter,
+            "otel:otap-dataflow-plugin/otel-kernels@0.2.0.value-selection": crate::log_values::ValueSelection,
         },
     });
 }

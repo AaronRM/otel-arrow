@@ -57,11 +57,12 @@ resource handle; the host executes them natively on Arrow arrays and
 forwards returned OTAP records without additional bridge-level schema
 re-validation.
 
-The WIT contract in `../wasm-guest-sdk/wit/plugin.wit` freezes only the tiny
+The WIT contract in `../wasm-guest-sdk/wit/plugin.wit` defines only the tiny
 surface this slice needs:
 
 - `otel-kernels`: the `pdata` resource, `pdata-num-rows`, `clone-pdata`,
-  `filter-by-attribute-eq`, and the `attr-scope` enum.
+  `filter-by-attribute-eq`, the `attr-scope` enum, and
+  [string value editing](#string-value-selection-and-editing).
 - `processor`: `process(data) -> list<output>`, where each output owns pdata
   and optionally names a port. An empty list intentionally drops the input.
 - `host-services`: a capability-limited, host-provided import giving the
@@ -146,14 +147,12 @@ see "Deferred to later phases" for what a real limits design still owes.
   copy budgets are silent no-ops; discovery returns an explicit `throttled`
   error.
 - **Resource handles.** The host-managed component resource table is capped at
-  10,000 entries during a guest call, and must be empty after all returned
-  pdata are reclaimed. A guest that retains any host resource across
-  `process` calls fails the node, so complete host-side batches cannot
-  accumulate across messages.
-- **Live pdata handles.** At most `max_outputs_per_call + 2` pdata handles may
-  be live at once during a `process` call, counting the input, clones, and
-  filter results. Creating another one traps; dropping a handle frees its
-  slot. Filters consume their input, so they do not add a handle.
+  10,000 entries during a guest call. After all returned pdata are reclaimed,
+  only compiled `value-prefilter`s may remain (at most four per instance).
+- **Live batch handles.** At most `max_outputs_per_call + 2` pdata and
+  selection handles combined may be live during `process`. Creating another
+  one traps; dropping a handle frees its slot. Filters and selections consume
+  their input, so they do not add a handle.
 - **Native Arrow allocations.** Kernel outputs live in collector memory,
   outside the guest's linear-memory cap. New Arrow-buffer capacity in kernel
   outputs is charged against a per-`process` budget: the larger of 1 MiB or
@@ -232,6 +231,18 @@ does not expose a post-drain lifecycle point after the last `process` call, so
 the experimental WIT contract defers guest teardown rather than approximating
 it through `Drop`.
 
+## String value selection and editing
+
+`select-string-values` currently supports logs only. Set
+`allow_log_value_access: true` on the node to grant access to string bodies and
+record, scope, and resource string attributes. Selecting from metrics or traces
+consumes the batch and returns `unsupported-signal`. The host prefilters values
+and applies edits atomically; the guest decides which edits to make.
+
+See the [WIT contract](../wasm-guest-sdk/wit/plugin.wit) for limits and
+failure semantics. Its output-buffer guarantee does not cover upstream
+copies or guest memory.
+
 ## Enabling in `df_engine`
 
 The shipping `df_engine` binary (`rust/otap-dataflow`) does not currently link
@@ -262,6 +273,9 @@ nodes:
       # `host-services.get-config`.
       config:
         some_plugin_setting: true
+      # Default false. Operator grant for log value access; plugin `config`
+      # cannot set it.
+      allow_log_value_access: false
 ```
 
 ## Multiple outputs and delivery
@@ -343,9 +357,10 @@ resource-abuse paths, so it remains a small example of normal plugin code.
 `plugins/test-plugin/` is a separate guest used only by host tests. It contains
 deliberately abnormal behavior selected through config flags: returned
 initialization errors, panics, fuel-exhausting loops, oversized allocations and
-strings, copy floods, and clock waits during initialization and processing.
-Keeping those paths in a test fixture prevents test requirements from turning
-the reference plugin into an example that real plugin authors should not follow.
+strings, copy floods, clock waits during initialization and processing, and
+log value editing contract violations (stale value IDs, overlapping edits,
+retained selections, and replacement-text floods). Its `DEMO-SECRET` edit is
+a synthetic end-to-end example for tests only.
 
 ### Building a guest plugin
 
@@ -381,10 +396,10 @@ with `wasm-tools component wit <plugin>.wasm | grep import`.
 
 ## Deferred to later phases
 
-The full kernel vocabulary, regex/hash/redact/truncate kernels, the escape
-hatches, the OPL path, an AOT module cache, and the
-exporter/receiver/extension worlds are all out of scope for this initial
-implementation.
+The full kernel vocabulary, additional hash and truncate operations beyond
+the initial string value selection and editing API, the escape hatches, the OPL
+path, an AOT module cache, and the exporter/receiver/extension worlds are all
+out of scope for this initial implementation.
 
 Also deferred, and more pressing:
 

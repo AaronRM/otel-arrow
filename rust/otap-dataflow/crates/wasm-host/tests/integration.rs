@@ -5,7 +5,8 @@
 //!
 //! Builds standalone `wasm32-wasip3` guests with Rust stable. The reference
 //! `severity-filter` proves the normal end-to-end processor path and import
-//! allowlist, while the purpose-built test guest exercises startup failures.
+//! allowlist, while the purpose-built test guest exercises startup failures
+//! and the value-editing kernels.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -30,7 +31,19 @@ use otel_arrow_dfe_otap::pdata::{Context, OtapPdata};
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::TryIntoWithOptions;
 use otel_arrow_dfe_pdata::otap::Logs;
+use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
+use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{
+    AnyValue, InstrumentationScope, any_value,
+};
+use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::{
+    LogRecord, LogsData, ResourceLogs, ScopeLogs,
+};
+use otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::{
+    ResourceSpans, ScopeSpans, Span, TracesData,
+};
+use otel_arrow_dfe_pdata::testing::equiv::assert_equivalent;
+use otel_arrow_dfe_pdata::testing::round_trip::{encode_logs, encode_traces, otap_to_otlp};
 use otel_arrow_dfe_pdata_codec::{
     CodecMetadata, CodecRegistration, CodecRegistry, EncodedPdata, OtapPayload, PdataEncoding,
 };
@@ -94,6 +107,69 @@ fn build_reference_guest_wasm() -> PathBuf {
 
 fn build_test_guest_wasm() -> PathBuf {
     build_guest_wasm("plugins/test-plugin", "wasm_host_test_guest.wasm")
+}
+
+/// Create a `wasm_processor` node from a raw node configuration through the
+/// registered factory.
+fn create_wasm_processor(
+    node_name: &'static str,
+    config: serde_json::Value,
+    rt: &TestRuntime<OtapPdata>,
+) -> Result<
+    otel_arrow_dfe_engine::processor::ProcessorWrapper<OtapPdata>,
+    otel_arrow_dfe_config::error::Error,
+> {
+    let factory = OTAP_PROCESSOR_FACTORIES
+        .iter()
+        .find(|f| f.name == WASM_PROCESSOR_URN)
+        .expect("WasmProcessor factory registered in OTAP_PROCESSOR_FACTORIES");
+    let controller_ctx = ControllerContext::new(TelemetryRegistryHandle::new());
+    let pipeline_ctx =
+        controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+    let mut node_config = NodeUserConfig::new_processor_config(WASM_PROCESSOR_URN);
+    node_config.config = config;
+    (factory.create)(
+        pipeline_ctx,
+        test_node(node_name),
+        Arc::new(node_config),
+        rt.config(),
+        &otel_arrow_dfe_engine::capability::registry::Capabilities::empty(),
+    )
+}
+
+/// One log record, under a named scope, whose body is the string `text`.
+fn string_body_logs(text: &str) -> LogsData {
+    LogsData {
+        resource_logs: vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                scope: Some(InstrumentationScope {
+                    name: "scope".to_string(),
+                    ..Default::default()
+                }),
+                log_records: vec![LogRecord {
+                    severity_text: "INFO".to_string(),
+                    body: Some(AnyValue {
+                        value: Some(any_value::Value::StringValue(text.to_string())),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    }
+}
+
+/// Decode the logs of an `OtapPdata`.
+fn logs_of(pdata: OtapPdata) -> LogsData {
+    let (_ctx, payload) = pdata.into_parts();
+    let records: OtapArrowRecords = payload
+        .try_into_with_default()
+        .expect("convert payload to otap records");
+    let OtlpProtoMessage::Logs(logs) = otap_to_otlp(&records) else {
+        panic!("expected logs output");
+    };
+    logs
 }
 
 /// Build a Logs `OtapPdata` with a `severity_text` column.
@@ -868,4 +944,129 @@ async fn wasm_runner_traces_fanout_recovery() {
     assert_eq!(recovered.as_ptr(), original.as_ptr());
     assert!(h.outcomes.try_recv().is_err());
     let _ = finish_running(h, &registry).await;
+}
+
+/// Scenario: The test guest selects a synthetic body value beginning with
+/// `DEMO-` and validates it against the fixed `DEMO-SECRET` example.
+/// Guarantees: The staged edit changes only the synthetic suffix; the log
+/// batch and its other fields survive the host/guest round trip.
+#[test]
+fn test_guest_edits_a_synthetic_value_end_to_end() {
+    let wasm_path = build_test_guest_wasm();
+    let rt: TestRuntime<OtapPdata> = TestRuntime::new();
+    let processor = create_wasm_processor(
+        "wasm-value-edit",
+        serde_json::json!({
+            "wasm_path": wasm_path,
+            "allow_log_value_access": true,
+            "config": { "edit_demo_value": true },
+        }),
+        &rt,
+    )
+    .expect("create value-edit test processor");
+    let input_logs = string_body_logs("DEMO-SECRET");
+    let expected_logs = string_body_logs("DEMO-EDITED");
+
+    let phase = rt.set_processor(processor);
+    phase
+        .run_test(|mut ctx| async move {
+            let input = OtapPdata::new(Context::default(), encode_logs(&input_logs).into());
+            ctx.process(Message::PData(input))
+                .await
+                .expect("process synthetic value");
+
+            let mut outputs = ctx.drain_pdata().await.into_iter();
+            assert_equivalent(
+                &[OtlpProtoMessage::Logs(expected_logs)],
+                &[OtlpProtoMessage::Logs(logs_of(
+                    outputs.next().expect("edited output"),
+                ))],
+            );
+            assert!(outputs.next().is_none());
+        })
+        .validate(|_| async move {});
+}
+
+/// Scenario: The value-edit test guest receives a traces batch while its
+/// operator access grant is enabled.
+/// Guarantees: Selection returns `unsupported-signal`, and the guest drops
+/// the batch rather than forwarding values it cannot inspect or edit.
+#[test]
+fn test_guest_drops_unsupported_signals() {
+    let wasm_path = build_test_guest_wasm();
+    let rt: TestRuntime<OtapPdata> = TestRuntime::new();
+    let processor = create_wasm_processor(
+        "wasm-value-edit-unsupported-signal",
+        serde_json::json!({
+            "wasm_path": wasm_path,
+            "allow_log_value_access": true,
+            "config": { "edit_demo_value": true },
+        }),
+        &rt,
+    )
+    .expect("create value-edit test processor");
+    let traces = TracesData {
+        resource_spans: vec![ResourceSpans {
+            scope_spans: vec![ScopeSpans {
+                scope: Some(InstrumentationScope {
+                    name: "scope".to_string(),
+                    ..Default::default()
+                }),
+                spans: vec![Span {
+                    trace_id: vec![1; 16],
+                    span_id: vec![2; 8],
+                    name: "DEMO-SECRET".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+
+    rt.set_processor(processor)
+        .run_test(|mut ctx| async move {
+            let input = OtapPdata::new(Context::default(), encode_traces(&traces).into());
+            ctx.process(Message::PData(input))
+                .await
+                .expect("process unsupported traces batch");
+            assert!(
+                ctx.drain_pdata().await.is_empty(),
+                "unsupported signal must not be forwarded"
+            );
+        })
+        .validate(|_| async move {});
+}
+
+/// Scenario: The test guest requests value access without the
+/// operator's `allow_log_value_access` grant, with and without a
+/// plugin config that tries to grant access.
+/// Guarantees: Factory construction fails at startup because the guest cannot
+/// compile its prefilter, so a plugin never runs with log value
+/// access the operator did not grant, and plugin config cannot grant it.
+#[test]
+fn test_guest_value_access_requires_operator_grant() {
+    let wasm_path = build_test_guest_wasm();
+    for config in [
+        serde_json::json!({
+            "wasm_path": wasm_path,
+            "config": { "edit_demo_value": true },
+        }),
+        serde_json::json!({
+            "wasm_path": wasm_path,
+            "config": {
+                "edit_demo_value": true,
+                "allow_log_value_access": true,
+            },
+        }),
+    ] {
+        let rt: TestRuntime<OtapPdata> = TestRuntime::new();
+        match create_wasm_processor("wasm-value-edit-denied", config, &rt) {
+            Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig { error }) => {
+                assert!(error.contains("access-disabled"), "{error}");
+            }
+            Ok(_) => panic!("log value access must require the operator grant"),
+            Err(other) => panic!("expected InvalidUserConfig, got {other:?}"),
+        }
+    }
 }
