@@ -49,6 +49,7 @@ use crate::bindings::exports::otel::otap_dataflow_plugin::processor::Output;
 use crate::host::{
     GuestCounterActivity, HostPdata, HostState, MAX_GUEST_HOSTCALL_BYTES, add_wasi_clocks_to_linker,
 };
+use crate::log_values::ValuePrefilter;
 use crate::metrics::WasmProcessorAllMetrics;
 
 /// URN identifying the WASM processor component.
@@ -154,6 +155,10 @@ pub struct WasmProcessorConfig {
     /// defaults to `None`, served as `null`).
     #[serde(default)]
     pub config: Option<serde_json::Value>,
+    /// Grant access to log string bodies and record, scope, and resource
+    /// string attributes. Defaults to `false`; plugin `config` cannot grant it.
+    #[serde(default)]
+    pub allow_log_value_access: bool,
     /// Maximum outputs returned by one guest invocation (1..=256).
     #[serde(default = "default_max_outputs")]
     pub max_outputs_per_call: usize,
@@ -211,6 +216,45 @@ pub struct WasmProcessor {
 }
 
 impl WasmProcessor {
+    /// Test shorthand for [`Self::from_path_with_options`] with the default
+    /// deadline and log value access disabled.
+    #[cfg(test)]
+    fn from_path(
+        wasm_path: &PathBuf,
+        plugin_config: Option<&serde_json::Value>,
+        node_name: String,
+        metrics: WasmProcessorAllMetrics,
+    ) -> Result<Self, ConfigError> {
+        Self::from_path_with_options(
+            wasm_path,
+            plugin_config,
+            node_name,
+            metrics,
+            GUEST_CALL_TIMEOUT,
+            false,
+        )
+    }
+
+    /// Test shorthand for [`Self::from_path_with_options`] with log value
+    /// access disabled.
+    #[cfg(test)]
+    fn from_path_with_timeout(
+        wasm_path: &PathBuf,
+        plugin_config: Option<&serde_json::Value>,
+        node_name: String,
+        metrics: WasmProcessorAllMetrics,
+        guest_call_timeout: Duration,
+    ) -> Result<Self, ConfigError> {
+        Self::from_path_with_options(
+            wasm_path,
+            plugin_config,
+            node_name,
+            metrics,
+            guest_call_timeout,
+            false,
+        )
+    }
+
     /// Compile and instantiate the plugin at `wasm_path`, serve `config` (if
     /// any) via `host-services.get-config`, and call the guest's `initialize`
     /// export exactly once before returning.
@@ -219,28 +263,13 @@ impl WasmProcessor {
     /// Initialization failures are propagated as `ConfigError::InvalidUserConfig`
     /// so a misconfigured plugin fails pipeline *startup*, not a later
     /// runtime `process` call.
-    ///
-    fn from_path(
-        wasm_path: &PathBuf,
-        plugin_config: Option<&serde_json::Value>,
-        node_name: String,
-        metrics: WasmProcessorAllMetrics,
-    ) -> Result<Self, ConfigError> {
-        Self::from_path_with_timeout(
-            wasm_path,
-            plugin_config,
-            node_name,
-            metrics,
-            GUEST_CALL_TIMEOUT,
-        )
-    }
-
-    fn from_path_with_timeout(
+    fn from_path_with_options(
         wasm_path: &PathBuf,
         plugin_config: Option<&serde_json::Value>,
         node_name: String,
         mut metrics: WasmProcessorAllMetrics,
         guest_call_timeout: Duration,
+        allow_log_value_access: bool,
     ) -> Result<Self, ConfigError> {
         let mut engine_config = Config::new();
         let _ = engine_config.consume_fuel(true);
@@ -285,9 +314,12 @@ impl WasmProcessor {
                 error: format!("failed to serialize plugin config for the guest: {e}"),
             })?;
 
+        // Log value access must be fixed before `initialize`, where guests
+        // compile prefilters and fail startup if access is disabled.
         let mut store = Store::new(
             &engine,
-            HostState::with_config_for_node(config_blob, node_name),
+            HostState::with_config_for_node(config_blob, node_name)
+                .with_log_value_access(allow_log_value_access),
         );
         // Limit canonical-ABI lifting before allocating guest-sized strings,
         // including imports during instantiation and exported error results.
@@ -479,7 +511,15 @@ impl WasmProcessor {
             });
         }
 
-        if !self.store.data().table.is_empty() {
+        // Compiled value prefilters are the only host resources a guest may
+        // keep across calls; their count is capped separately.
+        if self
+            .store
+            .data_mut()
+            .table
+            .iter_mut()
+            .any(|entry| !entry.is::<ValuePrefilter>())
+        {
             self.poisoned = true;
             return Err(wasmtime::Error::msg(
                 "guest retained host resources after process returned",
@@ -781,11 +821,13 @@ fn create_wasm_processor(
 
     let metrics = WasmProcessorAllMetrics::new(&pipeline_ctx);
     config.validate()?;
-    let mut processor = WasmProcessor::from_path(
+    let mut processor = WasmProcessor::from_path_with_options(
         &config.wasm_path,
         config.config.as_ref(),
         node.name.to_string(),
         metrics,
+        GUEST_CALL_TIMEOUT,
+        config.allow_log_value_access,
     )?;
     processor.max_outputs_per_call = config.max_outputs_per_call;
     processor.contexts = Contexts::new(
@@ -2521,6 +2563,113 @@ mod tests {
             "trap should identify the native byte budget, got: {error:#}"
         );
         assert!(processor.poisoned);
+    }
+
+    fn value_edit_processor(plugin_config: serde_json::Value) -> WasmProcessor {
+        let wasm_path = build_test_guest_wasm_for_unit_tests();
+        let controller_ctx = ControllerContext::new(
+            otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle::new(),
+        );
+        let pipeline_ctx =
+            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        WasmProcessor::from_path_with_options(
+            &wasm_path,
+            Some(&plugin_config),
+            "value-edit-test".to_string(),
+            WasmProcessorAllMetrics::new(&pipeline_ctx),
+            GUEST_CALL_TIMEOUT,
+            true,
+        )
+        .expect("value-edit test guest initializes")
+    }
+
+    fn string_body_batch(texts: &[&str]) -> OtapArrowRecords {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{AnyValue, any_value};
+        use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::LogRecord;
+        otel_arrow_dfe_pdata::testing::round_trip::to_otap_logs(
+            texts
+                .iter()
+                .map(|text| LogRecord {
+                    body: Some(AnyValue {
+                        value: Some(any_value::Value::StringValue((*text).to_string())),
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+    }
+
+    fn only_prefilters_remain(processor: &mut WasmProcessor) -> bool {
+        let table = &mut processor.store.data_mut().table;
+        !table.is_empty() && table.iter_mut().all(|entry| entry.is::<ValuePrefilter>())
+    }
+
+    /// Scenario: A guest retains a prefilter and replays a prior value ID.
+    /// Guarantees: The prefilter survives; replay traps and poisons the instance.
+    #[test]
+    fn replayed_value_id_traps_and_poisons_instance() {
+        let mut processor = value_edit_processor(serde_json::json!({ "edit_stale_id": true }));
+
+        let first =
+            futures::executor::block_on(processor.run_guest(string_body_batch(&["first body"])))
+                .expect("the first call has no prior ID to replay");
+        assert_eq!(first.len(), 1);
+        assert!(!processor.poisoned);
+        assert!(only_prefilters_remain(&mut processor));
+
+        let error =
+            futures::executor::block_on(processor.run_guest(string_body_batch(&["second body"])))
+                .expect_err("a replayed value ID must trap");
+        let message = format!("{error:#}");
+        assert!(message.contains("stale"), "{message}");
+        assert!(processor.poisoned);
+    }
+
+    /// Scenario: A guest stages two overlapping edits on one body value.
+    /// Guarantees: The host traps, the instance is poisoned so no partially
+    /// edited batch is forwarded, and the trap message omits value text.
+    #[test]
+    fn overlapping_value_edits_trap_without_echoing_text() {
+        let mut processor = value_edit_processor(serde_json::json!({ "edit_overlap": true }));
+        let error = futures::executor::block_on(
+            processor.run_guest(string_body_batch(&["sekrit body text"])),
+        )
+        .expect_err("overlapping edits must trap");
+        let message = format!("{error:#}");
+        assert!(message.contains("overlap"), "{message}");
+        assert!(!message.contains("sekrit"), "{message}");
+        assert!(processor.poisoned);
+    }
+
+    /// Scenario: A guest keeps a selection after `process` returns.
+    /// Guarantees: The retained-resource check poisons the instance.
+    #[test]
+    fn guest_cannot_retain_value_selection_across_process_calls() {
+        let mut processor = value_edit_processor(serde_json::json!({ "retain_selection": true }));
+        let error =
+            futures::executor::block_on(processor.run_guest(string_body_batch(&["held body"])))
+                .expect_err("retaining a selection across calls must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("retained host resources after process returned"),
+            "{error:#}"
+        );
+        assert!(processor.poisoned);
+    }
+
+    /// Scenario: A guest stages more replacement text than one selection allows.
+    /// Guarantees: No output is forwarded; the instance keeps only its
+    /// prefilter and is not poisoned.
+    #[test]
+    fn edit_limit_exhaustion_drops_the_batch_without_poisoning() {
+        let mut processor = value_edit_processor(serde_json::json!({ "edit_text_flood": true }));
+        let body = "x".repeat(300);
+        let output = futures::executor::block_on(processor.run_guest(string_body_batch(&[&body])))
+            .expect("a recoverable limit must not trap");
+        assert!(output.is_empty(), "an unedited batch must not be forwarded");
+        assert!(!processor.poisoned);
+        assert!(only_prefilters_remain(&mut processor));
     }
 
     /// Scenario: Host-side fault injection supplies a missing output resource

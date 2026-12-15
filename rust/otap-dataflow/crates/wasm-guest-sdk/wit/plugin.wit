@@ -63,6 +63,143 @@ interface otel-kernels {
         key: string,
         value: string,
     ) -> pdata;
+
+    // Log value access requires `allow_log_value_access: true` on the node;
+    // plugin configuration cannot grant it.
+
+    /// Host-compiled prefilter, reusable across `process` calls. Compile it
+    /// during `initialize`. Unmatched values are not disclosed or edited;
+    /// use `(?s).` to match all eligible values.
+    resource value-prefilter;
+
+    /// Owns the input batch and staged edits. Apply or drop it before the
+    /// guest call returns. Dropping it discards the batch.
+    resource value-selection;
+
+    /// String value targets currently supported for logs. Editing a scope
+    /// or resource attribute affects every record sharing it.
+    enum value-target {
+        body,
+        record-attribute,
+        scope-attribute,
+        resource-attribute,
+    }
+
+    /// Why `compile-value-prefilter` rejected a request.
+    enum prefilter-error {
+        access-disabled,
+        limit-exceeded,
+        invalid-syntax,
+        /// The compiled pattern set exceeds the host's program-size limits.
+        too-complex,
+    }
+
+    /// Recoverable failure: the host has discarded this operation's batch.
+    /// Do not forward a clone as a fallback.
+    enum value-edit-error {
+        unsupported-signal,
+        limit-exceeded,
+        /// A targeted column is malformed or uses an unsupported encoding.
+        malformed-batch,
+        rewrite-failed,
+    }
+
+    /// One selected string value.
+    record selected-value {
+        /// Opaque ID; never reused within a plugin instance.
+        id: u64,
+        target: value-target,
+        /// Read-only attribute key; `none` for bodies.
+        key: option<string>,
+        /// The complete, original value text.
+        text: string,
+    }
+
+    /// Replacement for one edited byte range.
+    variant replacement {
+        /// Replacement text; empty to delete the range.
+        text(string),
+        /// Replace every byte of the range with this byte. Must be printable
+        /// ASCII (0x20 through 0x7E). Preserves the value's UTF-8 byte
+        /// length, not its character count.
+        mask(u8),
+    }
+
+    /// Non-empty byte range `[start, end)` in the original `selected-value.text`.
+    /// Both offsets must be in bounds and on UTF-8 character boundaries.
+    record value-edit {
+        id: u64,
+        start: u32,
+        end: u32,
+        replacement: replacement,
+    }
+
+    /// Match anywhere in the value text or, for attributes, in the key.
+    /// With both pattern lists empty, nothing matches.
+    ///
+    /// Patterns use the syntax of the Rust `regex` crate (Unicode-aware,
+    /// no look-around or backreferences). Matching time is linear in input
+    /// length for a compiled set, but depends on pattern complexity and is
+    /// not preemptible.
+    ///
+    /// Provisional limits: at most 64 patterns in total, each at most 4096
+    /// bytes; a bounded compiled program size; at most 4 live prefilters per
+    /// instance; at most 4 compile calls per guest call. Pattern bytes count
+    /// toward the string-copy budgets described on `host-services`.
+    compile-value-prefilter: async func(
+        value-patterns: list<string>,
+        key-patterns: list<string>,
+    ) -> result<value-prefilter, prefilter-error>;
+
+    /// Consume `data` and return the selection and matching values.
+    /// Currently only logs are supported; metrics and traces return
+    /// `unsupported-signal`.
+    ///
+    /// Only non-empty strings in the requested fields are eligible; maps,
+    /// arrays and other fields are not traversed. Results follow `value-target`
+    /// declaration order, then row order. Repeated targets are ignored.
+    ///
+    /// Provisional per-guest-call limits, shared by every call in one
+    /// `process` invocation: 131,072 rows across targeted value columns
+    /// (including null and empty rows), 16 MiB of stored string bytes
+    /// examined (counting each row's full length even for dictionary
+    /// columns, plus keys when using key patterns), 8 MiB of disclosed text
+    /// and keys, and 65,536 selected values.
+    ///
+    /// Traps if log value access is disabled or `prefilter` is invalid.
+    select-string-values: async func(
+        data: pdata,
+        prefilter: borrow<value-prefilter>,
+        targets: list<value-target>,
+    ) -> result<tuple<value-selection, list<selected-value>>, value-edit-error>;
+
+    /// Stage edits in chunks subject to the 16 KiB per-lift budget.
+    /// Empty chunks are accepted unless the selection has failed.
+    ///
+    /// Across chunks, edits must be sorted by (`id`, `start`), use IDs from
+    /// this selection, and not overlap. Adjacent ranges are allowed.
+    /// Invalid handles, ranges, replacements, or ordering trap.
+    ///
+    /// Provisional limits per selection: 131,072 edits and 1 MiB of replacement
+    /// text. Replacement text also counts toward the string-copy budgets
+    /// described on `host-services`. Exceeding a per-selection limit returns
+    /// `limit-exceeded`, including on subsequent calls on this selection.
+    add-value-edits: async func(
+        selection: borrow<value-selection>,
+        edits: list<value-edit>,
+    ) -> result<_, value-edit-error>;
+
+    /// Consume the selection and apply edits atomically. With no edits, the
+    /// original batch is returned unchanged. Otherwise the host preserves
+    /// unedited data but may change physical encodings of edited columns
+    /// and their attribute parent IDs.
+    ///
+    /// Returns `rewrite-failed` if the host cannot prove that output buffers
+    /// do not overlap the original string storage of edited columns,
+    /// including unused dictionary entries. No partial output is returned.
+    apply-value-edits: async func(
+        selection: value-selection,
+    ) -> result<pdata, value-edit-error>;
 }
 
 /// Processor plugin export.
@@ -314,9 +451,10 @@ interface lifecycle {
 /// - a 16 KiB encoded-input budget per canonical lift, including exported
 ///   results, and the aggregate string-copy byte budgets described above;
 /// - a cap on host-managed resources during each call, plus a post-`process`
-///   requirement that no host resource remains after all returned pdata are
-///   reclaimed, so complete host-side batches cannot accumulate across calls;
-/// - at most `max-outputs-per-call` + 2 live pdata handles during `process`;
+///   requirement that only compiled `value-prefilter` resources may remain
+///   after returned pdata are reclaimed;
+/// - at most `max-outputs-per-call` + 2 live pdata and selection handles
+///   combined during `process`;
 /// - a per-`process` budget for new Arrow buffers allocated by kernels: the
 ///   larger of 1 MiB or 8x the input's retained Arrow bytes, charged
 ///   cumulatively and measured after each kernel returns;

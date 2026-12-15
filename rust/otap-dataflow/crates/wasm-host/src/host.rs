@@ -17,7 +17,10 @@ use wasmtime_wasi::cli::{WasiCliCtx, WasiCliCtxView, WasiCliView};
 use wasmtime_wasi::p3::bindings::clocks::{monotonic_clock, system_clock, types as clock_types};
 
 use crate::bindings::otel::otap_dataflow_plugin::host_services::{self, LogLevel};
-use crate::bindings::otel::otap_dataflow_plugin::otel_kernels::{self, AttrScope};
+use crate::bindings::otel::otap_dataflow_plugin::otel_kernels::{
+    self, AttrScope, PrefilterError, SelectedValue, ValueEdit, ValueEditError, ValueTarget,
+};
+use crate::log_values::{ValueAccess, ValuePrefilter, ValueSelection};
 use crate::processor::WASM_PROCESSOR_URN;
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otap::filter::{IdBitmapPool, filter_otap_batch};
@@ -297,8 +300,7 @@ pub struct HostState {
     /// Accumulator for total host kernel invocations during a single guest call.
     /// Drained and added to telemetry counters after each `run_guest` return.
     pub kernel_calls: u64,
-    /// Pdata handles currently in [`Self::table`], maintained by
-    /// [`Self::push_pdata`] and [`Self::delete_pdata`].
+    /// Pdata and value-selection handles currently in [`Self::table`].
     live_pdata: usize,
     /// Maximum value of [`Self::live_pdata`], set by
     /// [`Self::begin_process_call`].
@@ -353,6 +355,7 @@ pub struct HostState {
     /// Accumulator for `log` messages truncated to `MAX_GUEST_LOG_MESSAGE_LEN`
     /// before being forwarded to telemetry. Drained by the processor.
     pub log_message_truncated: u64,
+    value_access: ValueAccess,
     #[cfg(test)]
     test_limiter_now: Option<std::time::Instant>,
 }
@@ -402,9 +405,17 @@ impl HostState {
             guest_copy_budget: GuestCopyBudget::new(),
             host_service_calls_rejected: 0,
             log_message_truncated: 0,
+            value_access: ValueAccess::new(false),
             #[cfg(test)]
             test_limiter_now: None,
         }
+    }
+
+    /// Set operator-granted log value access, denied by default.
+    #[must_use]
+    pub fn with_log_value_access(mut self, enabled: bool) -> Self {
+        self.value_access = ValueAccess::new(enabled);
+        self
     }
 
     /// Consume one call token from the shared host-service rate
@@ -454,6 +465,7 @@ impl HostState {
     pub fn begin_guest_call(&mut self) {
         self.kernel_calls = 0;
         self.guest_copy_budget.remaining = GUEST_COPY_BYTE_BURST;
+        self.value_access.begin_guest_call();
         self.native_bytes_charged = 0;
         self.native_byte_limit = MIN_NATIVE_BYTES_PER_GUEST_CALL;
     }
@@ -501,9 +513,13 @@ impl HostState {
         handle: Resource<HostPdata>,
     ) -> Result<HostPdata, ResourceTableError> {
         let pdata = self.table.delete(handle)?;
+        self.release_batch_slot();
+        Ok(pdata)
+    }
+
+    fn release_batch_slot(&mut self) {
         debug_assert!(self.live_pdata > 0, "pdata inserted without push_pdata");
         self.live_pdata = self.live_pdata.saturating_sub(1);
-        Ok(pdata)
     }
 
     /// Charge the Arrow buffers `output` does not share with `input` against
@@ -744,6 +760,22 @@ impl otel_kernels::HostPdata for HostState {
     }
 }
 
+impl otel_kernels::HostValuePrefilter for HostState {
+    fn drop(&mut self, prefilter: Resource<ValuePrefilter>) -> wasmtime::Result<()> {
+        let _ = self.table.delete(prefilter)?;
+        self.value_access.prefilter_dropped();
+        Ok(())
+    }
+}
+
+impl otel_kernels::HostValueSelection for HostState {
+    fn drop(&mut self, selection: Resource<ValueSelection>) -> wasmtime::Result<()> {
+        let _ = self.table.delete(selection)?;
+        self.release_batch_slot();
+        Ok(())
+    }
+}
+
 impl otel_kernels::Host for HostState {}
 impl host_services::Host for HostState {}
 
@@ -813,6 +845,106 @@ impl HostState {
         };
 
         self.push_kernel_output(&input, result)
+    }
+
+    fn compile_value_prefilter(
+        &mut self,
+        value_patterns: Vec<String>,
+        key_patterns: Vec<String>,
+    ) -> wasmtime::Result<Result<Resource<ValuePrefilter>, PrefilterError>> {
+        self.consume_guest_copy_budget(
+            value_patterns
+                .iter()
+                .chain(&key_patterns)
+                .map(String::len)
+                .sum(),
+        )?;
+        self.consume_kernel_call_budget()?;
+        let prefilter = match self.value_access.compile(&value_patterns, &key_patterns) {
+            Ok(prefilter) => prefilter,
+            Err(error) => return Ok(Err(error)),
+        };
+        // Patterns are guest data and may describe sensitive values; never
+        // include them in errors or telemetry.
+        let handle = self.table.push(prefilter).map_err(|e| {
+            wasmtime::Error::msg(format!("value-prefilter resource table push failed: {e}"))
+        })?;
+        Ok(Ok(handle))
+    }
+
+    fn select_string_values(
+        &mut self,
+        data: Resource<HostPdata>,
+        prefilter: Resource<ValuePrefilter>,
+        targets: Vec<ValueTarget>,
+    ) -> wasmtime::Result<Result<(Resource<ValueSelection>, Vec<SelectedValue>), ValueEditError>>
+    {
+        self.consume_kernel_call_budget()?;
+        if !self.value_access.enabled() {
+            return Err(wasmtime::Error::msg(
+                "log value access is disabled for this wasm_processor node \
+                 (set allow_log_value_access: true in the node configuration)",
+            ));
+        }
+        let input = self.delete_pdata(data)?.otap_batch;
+        let prefilter = self.table.get(&prefilter).map_err(|error| {
+            wasmtime::Error::msg(format!("invalid value-prefilter resource handle: {error}"))
+        })?;
+        let (selection, values) = match self.value_access.select(input, prefilter, &targets) {
+            Ok(selection) => selection,
+            Err(error) => return Ok(Err(error)),
+        };
+        let handle = self.table.push(selection).map_err(|error| {
+            wasmtime::Error::msg(format!(
+                "value-selection resource table push failed: {error}"
+            ))
+        })?;
+        // The selection takes the slot released by its input.
+        self.live_pdata += 1;
+        Ok(Ok((handle, values)))
+    }
+
+    fn add_value_edits(
+        &mut self,
+        selection: Resource<ValueSelection>,
+        edits: Vec<ValueEdit>,
+    ) -> wasmtime::Result<Result<(), ValueEditError>> {
+        let text_bytes = edits
+            .iter()
+            .map(|edit| match &edit.replacement {
+                otel_kernels::Replacement::Text(text) => text.len(),
+                otel_kernels::Replacement::Mask(_) => 0,
+            })
+            .sum();
+        self.consume_guest_copy_budget(text_bytes)?;
+        self.consume_kernel_call_budget()?;
+        let selection = self.table.get_mut(&selection).map_err(|e| {
+            wasmtime::Error::msg(format!("invalid value-selection resource handle: {e}"))
+        })?;
+        selection
+            .add_edits(edits)
+            .map_err(|violation| wasmtime::Error::msg(violation.to_string()))
+    }
+
+    fn apply_value_edits(
+        &mut self,
+        selection: Resource<ValueSelection>,
+    ) -> wasmtime::Result<Result<Resource<HostPdata>, ValueEditError>> {
+        self.consume_kernel_call_budget()?;
+        let selection = self.table.delete(selection).map_err(|e| {
+            wasmtime::Error::msg(format!("invalid value-selection resource handle: {e}"))
+        })?;
+        self.release_batch_slot();
+        let input = selection.rewrite_input().cloned();
+        let otap_batch = match selection.apply() {
+            Ok(otap_batch) => otap_batch,
+            Err(error) => return Ok(Err(error)),
+        };
+        let handle = match input {
+            Some(input) => self.push_kernel_output(&input, otap_batch)?,
+            None => self.push_pdata(HostPdata { otap_batch })?,
+        };
+        Ok(Ok(handle))
     }
 
     fn host_abi_version(&mut self) -> wasmtime::Result<u32> {
@@ -976,6 +1108,43 @@ impl otel_kernels::HostWithStore<HostState> for HasSelf<HostState> {
         value: String,
     ) -> wasmtime::Result<Resource<HostPdata>> {
         accessor.with(|mut access| access.get().filter_by_attribute_eq(data, scope, key, value))
+    }
+
+    async fn compile_value_prefilter(
+        accessor: &Accessor<HostState, Self>,
+        value_patterns: Vec<String>,
+        key_patterns: Vec<String>,
+    ) -> wasmtime::Result<Result<Resource<ValuePrefilter>, PrefilterError>> {
+        accessor.with(|mut access| {
+            access
+                .get()
+                .compile_value_prefilter(value_patterns, key_patterns)
+        })
+    }
+
+    async fn select_string_values(
+        accessor: &Accessor<HostState, Self>,
+        data: Resource<HostPdata>,
+        prefilter: Resource<ValuePrefilter>,
+        targets: Vec<ValueTarget>,
+    ) -> wasmtime::Result<Result<(Resource<ValueSelection>, Vec<SelectedValue>), ValueEditError>>
+    {
+        accessor.with(|mut access| access.get().select_string_values(data, prefilter, targets))
+    }
+
+    async fn add_value_edits(
+        accessor: &Accessor<HostState, Self>,
+        selection: Resource<ValueSelection>,
+        edits: Vec<ValueEdit>,
+    ) -> wasmtime::Result<Result<(), ValueEditError>> {
+        accessor.with(|mut access| access.get().add_value_edits(selection, edits))
+    }
+
+    async fn apply_value_edits(
+        accessor: &Accessor<HostState, Self>,
+        selection: Resource<ValueSelection>,
+    ) -> wasmtime::Result<Result<Resource<HostPdata>, ValueEditError>> {
+        accessor.with(|mut access| access.get().apply_value_edits(selection))
     }
 }
 
@@ -1732,6 +1901,216 @@ mod tests {
         assert!(
             error.to_string().contains("invalid pdata resource handle"),
             "trap should identify the handle problem, got: {error}"
+        );
+    }
+
+    fn string_body_logs(texts: &[&str]) -> OtapArrowRecords {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::any_value::Value;
+        to_otap_logs(
+            texts
+                .iter()
+                .map(|text| LogRecord {
+                    body: Some(AnyValue {
+                        value: Some(Value::StringValue((*text).to_string())),
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+    }
+
+    fn compile(host: &mut HostState, pattern: &str) -> Resource<ValuePrefilter> {
+        host.compile_value_prefilter(vec![pattern.to_string()], Vec::new())
+            .expect("compile must not trap")
+            .expect("prefilter compiles")
+    }
+
+    fn borrowed(prefilter: &Resource<ValuePrefilter>) -> Resource<ValuePrefilter> {
+        Resource::new_borrow(prefilter.rep())
+    }
+
+    fn table_kinds(host: &mut HostState) -> (usize, usize) {
+        host.table
+            .iter_mut()
+            .fold((0, 0), |(prefilters, other), entry| {
+                if entry.is::<ValuePrefilter>() {
+                    (prefilters + 1, other)
+                } else {
+                    (prefilters, other + 1)
+                }
+            })
+    }
+
+    /// Scenario: A guest uses the kernels without `allow_log_value_access`.
+    /// Guarantees: Compilation returns `access-disabled`; selection traps
+    /// before consuming the batch and names the missing operator setting.
+    #[test]
+    fn log_value_kernels_require_operator_access() {
+        let mut host = HostState::new();
+        assert!(matches!(
+            host.compile_value_prefilter(vec!["x".to_string()], Vec::new())
+                .expect("compile must not trap"),
+            Err(PrefilterError::AccessDisabled)
+        ));
+        let data = host
+            .push_pdata(HostPdata {
+                otap_batch: string_body_logs(&["x"]),
+            })
+            .expect("push pdata");
+        let error = host
+            .select_string_values(
+                data,
+                Resource::new_borrow(u32::MAX),
+                vec![ValueTarget::Body],
+            )
+            .expect_err("disabled access must trap");
+        assert!(
+            error.to_string().contains("allow_log_value_access"),
+            "{error}"
+        );
+        assert_eq!(table_kinds(&mut host), (0, 1));
+    }
+
+    /// Scenario: A selection exceeds the examined-bytes limit.
+    /// Guarantees: Non-trapping `limit-exceeded` releases the input and its slot.
+    #[test]
+    fn failed_selection_releases_input_pdata() {
+        let mut host = HostState::new().with_log_value_access(true);
+        host.begin_guest_call();
+        let digits = compile(&mut host, "[0-9]");
+        let oversized = "x".repeat(crate::log_values::MAX_EXAMINED_VALUE_BYTES_PER_GUEST_CALL + 1);
+        let data = host
+            .push_pdata(HostPdata {
+                otap_batch: string_body_logs(&[&oversized]),
+            })
+            .expect("push pdata");
+        assert!(matches!(
+            host.select_string_values(data, borrowed(&digits), vec![ValueTarget::Body])
+                .expect("limits must not trap"),
+            Err(ValueEditError::LimitExceeded)
+        ));
+        assert_eq!(table_kinds(&mut host), (1, 0));
+        assert_eq!(host.live_pdata, 0);
+    }
+
+    /// Scenario: A guest keeps the maximum number of prefilters alive and
+    /// then drops one.
+    /// Guarantees: Further compilation is refused while the cap is reached
+    /// and succeeds once the resource drop releases a slot.
+    #[test]
+    fn dropping_a_prefilter_releases_its_live_slot() {
+        let mut host = HostState::new().with_log_value_access(true);
+        host.begin_guest_call();
+        let live: Vec<_> = (0..crate::log_values::MAX_LIVE_PREFILTERS)
+            .map(|_| compile(&mut host, "x"))
+            .collect();
+        host.begin_guest_call();
+        assert!(matches!(
+            host.compile_value_prefilter(vec!["x".to_string()], Vec::new())
+                .expect("compile must not trap"),
+            Err(PrefilterError::LimitExceeded)
+        ));
+        let first = live.into_iter().next().expect("one prefilter");
+        otel_kernels::HostValuePrefilter::drop(&mut host, first).expect("drop prefilter");
+        let _ = compile(&mut host, "x");
+    }
+
+    /// Scenario: A guest masks a body and record attribute via resource handles.
+    /// Guarantees: Both masks reach the output, the selection and output reuse
+    /// the input slot, and the rewrite is charged against the native budget.
+    #[test]
+    fn value_edits_round_trip_through_the_resource_table() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::KeyValue;
+        use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::any_value::Value;
+
+        let string = |text: &str| {
+            Some(AnyValue {
+                value: Some(Value::StringValue(text.to_string())),
+            })
+        };
+        let mut host = HostState::new().with_log_value_access(true);
+        host.begin_guest_call();
+        host.max_live_pdata = 1;
+        let digits = compile(&mut host, "[0-9]");
+        let data = host
+            .push_pdata(HostPdata {
+                otap_batch: to_otap_logs(vec![
+                    LogRecord {
+                        body: string("pin 1234"),
+                        attributes: vec![KeyValue {
+                            key: "code".to_string(),
+                            value: string("5678"),
+                        }],
+                        ..Default::default()
+                    },
+                    LogRecord {
+                        body: string("no digits"),
+                        ..Default::default()
+                    },
+                ]),
+            })
+            .expect("push pdata");
+        let (selection, selected) = host
+            .select_string_values(
+                data,
+                borrowed(&digits),
+                vec![ValueTarget::Body, ValueTarget::RecordAttribute],
+            )
+            .expect("no trap")
+            .expect("selection succeeds");
+        assert_eq!(host.live_pdata, 1);
+        let texts: Vec<&str> = selected.iter().map(|value| value.text.as_str()).collect();
+        assert_eq!(texts, ["pin 1234", "5678"]);
+        let mask = |id, start, end| ValueEdit {
+            id,
+            start,
+            end,
+            replacement: otel_kernels::Replacement::Mask(b'#'),
+        };
+        host.add_value_edits(
+            Resource::new_borrow(selection.rep()),
+            vec![mask(selected[0].id, 4, 8), mask(selected[1].id, 0, 4)],
+        )
+        .expect("no trap")
+        .expect("edits staged");
+        let output = host
+            .apply_value_edits(selection)
+            .expect("no trap")
+            .expect("apply succeeds");
+        assert_eq!(table_kinds(&mut host), (1, 1));
+        assert_eq!(host.live_pdata, 1);
+        assert!(host.native_bytes_charged > 0);
+
+        let output = host.delete_pdata(output).expect("output pdata").otap_batch;
+        assert_eq!(host.live_pdata, 0);
+        let OtlpProtoMessage::Logs(logs) = otap_to_otlp(&output) else {
+            panic!("expected logs");
+        };
+        let mut records: Vec<(Option<Value>, Vec<KeyValue>)> = logs
+            .resource_logs
+            .iter()
+            .flat_map(|resource| &resource.scope_logs)
+            .flat_map(|scope| &scope.log_records)
+            .map(|record| {
+                (
+                    record.body.as_ref().and_then(|body| body.value.clone()),
+                    record.attributes.clone(),
+                )
+            })
+            .collect();
+        records.sort_by_key(|(_, attributes)| attributes.len());
+        assert_eq!(
+            records,
+            vec![
+                (Some(Value::StringValue("no digits".to_string())), vec![]),
+                (
+                    Some(Value::StringValue("pin ####".to_string())),
+                    vec![KeyValue {
+                        key: "code".to_string(),
+                        value: string("####"),
+                    }]
+                ),
+            ]
         );
     }
 

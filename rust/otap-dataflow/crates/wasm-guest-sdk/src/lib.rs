@@ -29,12 +29,65 @@ pub use bindings::{
     exports::otel::otap_dataflow_plugin::processor::Output,
     otel::otap_dataflow_plugin::{
         host_services::{LogLevel, OutputInfo, OutputInfoError, get_output_info},
-        otel_kernels::{AttrScope, Pdata, clone_pdata, filter_by_attribute_eq, pdata_num_rows},
+        otel_kernels::{
+            AttrScope, Pdata, PrefilterError, Replacement, SelectedValue, ValueEdit,
+            ValueEditError, ValuePrefilter, ValueSelection, ValueTarget, add_value_edits,
+            apply_value_edits, clone_pdata, compile_value_prefilter, filter_by_attribute_eq,
+            pdata_num_rows, select_string_values,
+        },
     },
 };
 
 /// Exact host-services ABI version supported by this SDK.
 pub const HOST_SERVICES_ABI_VERSION: u32 = 2;
+
+/// Lift cost per edit, excluding replacement text. Checked by the host.
+pub const VALUE_EDIT_LIFT_COST: usize = 64;
+
+/// Chunk budget below the 16 KiB lift limit to leave room for other arguments.
+pub const VALUE_EDIT_CHUNK_BYTES: usize = 12 * 1024;
+
+/// Stage edits in chunks and return the selection for `apply-value-edits`.
+///
+/// The `add-value-edits` rules still apply. Errors discard the selection.
+/// An edit too large for one chunk returns [`ValueEditError::LimitExceeded`]
+/// before any edits are staged.
+#[cfg(feature = "guest")]
+pub async fn stage_value_edits(
+    selection: ValueSelection,
+    edits: Vec<ValueEdit>,
+) -> Result<ValueSelection, ValueEditError> {
+    if edits
+        .iter()
+        .any(|edit| value_edit_lift_bytes(edit) > VALUE_EDIT_CHUNK_BYTES)
+    {
+        return Err(ValueEditError::LimitExceeded);
+    }
+    let mut chunk = Vec::new();
+    let mut chunk_bytes = 0;
+    for edit in edits {
+        let edit_bytes = value_edit_lift_bytes(&edit);
+        if chunk_bytes + edit_bytes > VALUE_EDIT_CHUNK_BYTES {
+            add_value_edits(&selection, std::mem::take(&mut chunk)).await?;
+            chunk_bytes = 0;
+        }
+        chunk_bytes += edit_bytes;
+        chunk.push(edit);
+    }
+    if !chunk.is_empty() {
+        add_value_edits(&selection, chunk).await?;
+    }
+    Ok(selection)
+}
+
+#[cfg(feature = "guest")]
+fn value_edit_lift_bytes(edit: &ValueEdit) -> usize {
+    VALUE_EDIT_LIFT_COST
+        + match &edit.replacement {
+            Replacement::Text(text) => text.len(),
+            Replacement::Mask(_) => 0,
+        }
+}
 
 /// Error returned when plugin configuration cannot be fetched or deserialized.
 #[cfg(feature = "guest")]
